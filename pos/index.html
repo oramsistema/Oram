@@ -1200,7 +1200,7 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
   // ---------- Edición: nube o local (es el mismo programa) ----------
   // Modo local: todo se guarda en este equipo (IndexedDB) con una pieza que contesta igual que Supabase.
   const CLAVE_ESTADO_LOCAL = 'oramLocal_estado_v1';
-  const MODO_LOCAL = (()=>{ try{ return (!!window.oramEscritorio || localStorage.getItem('oramModo') === 'local') && !!window.OramLocal; }catch(e){ return false; } })();
+  const MODO_LOCAL = (()=>{ try{ return (!!window.oramEscritorio || (!!window.__oramEleccionPruebas && localStorage.getItem('oramModo') === 'local')) && !!window.OramLocal; }catch(e){ return false; } })();
   const NUBE_TXT = MODO_LOCAL ? 'el historial de este equipo' : 'la nube';
   function enLinea(){ return MODO_LOCAL || navigator.onLine; }
 
@@ -1336,10 +1336,11 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
           <input id="linkCodeInput" type="text" placeholder="Ej. FARM-COL-01" autocomplete="off" />
           <button type="button" class="btn-primary" id="linkSubmitBtn" style="width:100%;">Vincular</button>
           <p id="linkError" style="color:var(--red); font-size:.82rem; margin-top:10px; display:none;"></p>
-          <button type="button" class="link-btn" id="volverEleccionBtn" style="margin-top:16px; font-size:.85rem;">← Volver</button>
+          ${window.__oramEleccionPruebas ? `<button type="button" class="link-btn" id="volverEleccionBtn" style="margin-top:16px; font-size:.85rem;">← Volver</button>` : ''}
         </div>
       </div>`;
-    document.getElementById('volverEleccionBtn').addEventListener('click', renderEleccionModo);
+    const volverEleccion = document.getElementById('volverEleccionBtn');
+    if(volverEleccion) volverEleccion.addEventListener('click', renderEleccionModo);
     document.getElementById('linkSubmitBtn').addEventListener('click', handleLinkSubmit);
     document.getElementById('linkCodeInput').addEventListener('keydown', e=>{ if(e.key==='Enter') handleLinkSubmit(); });
   }
@@ -8413,7 +8414,14 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
 
   function boot(){
     if(MODO_LOCAL){ bootLocal(); return; }
-    if(cloudEnabled){ renderEleccionModo(); return; }
+    if(cloudEnabled){
+      // La página web es solo Plus: entra directo al código del negocio, como antes.
+      // (Oram Local es el programa de Windows; la elección queda solo para las pruebas automáticas.)
+      if(window.__oramEleccionPruebas){ renderEleccionModo(); return; }
+      renderLinkScreen();
+      const i = document.getElementById('linkCodeInput'); if(i) i.focus();
+      return;
+    }
     init();
   }
 
