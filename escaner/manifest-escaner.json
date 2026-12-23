@@ -4,7 +4,7 @@
   "description": "Escáner remoto para vender — celular como pistola lectora.",
   "start_url": "./",
   "scope": "./",
-  "id": "oram-escaner-app-unica-002",
+  "id": "./",
   "display": "standalone",
   "background_color": "#F3FBF6",
   "theme_color": "#16A34A",
@@ -14,13 +14,25 @@
       "src": "icon-escaner-192.png",
       "sizes": "192x192",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
     },
     {
       "src": "icon-escaner-512.png",
       "sizes": "512x512",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
+    },
+    {
+      "src": "icon-escaner-maskable-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "icon-escaner-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
     }
   ]
 }
