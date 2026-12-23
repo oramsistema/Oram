@@ -182,6 +182,7 @@
 
   let session = null;
   let negocios = [];
+  let sucursalesPorNegocio = {};          // sucursales (negocios hijo) agrupadas por negocio principal
   let activeNegocioId = null;
   let filtroClientes = 'todos';
 
@@ -283,7 +284,7 @@
     document.getElementById('app').innerHTML = `<div class="content"><p>Cargando…</p></div>`;
     const { data, error } = await supabaseClient.from('negocios').select('*').order('nombre_negocio');
     if(error){ showToast('No se pudieron cargar los negocios.', 'error'); negocios = []; }
-    else{ negocios = data || []; }
+    else{ separarSucursales(data || []); }
     renderApp();
   }
 
@@ -383,7 +384,7 @@
         else if(dias<=3){ vencInfo += ` · vence en ${dias} día(s)`; vencClass='due-soon'; }
       }
       return `<tr>
-        <td>${escapeHTML(n.nombre_negocio)}</td>
+        <td>${escapeHTML(n.nombre_negocio)}${n.usa_sucursales && (sucursalesPorNegocio[n.id]||[]).filter(x=> x.sucursal_activa !== false).length ? ` <span class="status-pill status-prueba">${(sucursalesPorNegocio[n.id]||[]).filter(x=> x.sucursal_activa !== false).length} sucursales</span>` : ''}</td>
         <td>${escapeHTML(n.giro||'—')}</td>
         <td>${escapeHTML(n.codigo)}</td>
         <td><span class="status-pill status-${n.estatus}">${n.estatus==='activo'?'Activo':'Suspendido'}</span>${n.estatus==='activo' && n.es_prueba ? ' <span class="status-pill status-prueba">En prueba'+(n.prueba_extendida?' (extendida)':'')+'</span>' : ''}</td>
@@ -517,6 +518,11 @@
         <label>Fecha de alta<input name="fecha_alta" type="date" value="${todayStr()}" /></label>
         <label>Código para su punto de venta*<input required name="codigo" type="text" placeholder="Ej. FARM-01" /></label>
         <label style="flex-direction:row; align-items:center; gap:8px; font-weight:400;">
+          <input type="checkbox" name="usa_sucursales" id="nuevoUsaSucursales" style="width:auto;" />
+          <span>Este cliente usa sucursales</span>
+        </label>
+        <div id="nuevoSucursalesBox" style="display:none;">${editorSucursalesHTML([])}</div>
+        <label style="flex-direction:row; align-items:center; gap:8px; font-weight:400;">
           <input type="checkbox" name="es_prueba" checked style="width:auto;" />
           <span>Periodo de prueba de 15 días (sin cobrar todavía)</span>
         </label>
@@ -526,6 +532,12 @@
       <button type="button" class="btn-primary" id="saveNewClient">Guardar cliente</button>
     `);
     const form = document.getElementById('newClientForm');
+    const sucBox = document.getElementById('nuevoSucursalesBox');
+    activarEditorSucursales(sucBox, n=>{ if(form.usa_sucursales.checked) form.precio_mensual.value = precioPlusSugerido(n); });
+    form.usa_sucursales.addEventListener('change', ()=>{
+      sucBox.style.display = form.usa_sucursales.checked ? 'block' : 'none';
+      if(form.usa_sucursales.checked){ form.precio_mensual.value = precioPlusSugerido(leerSucursalesEditor(sucBox).filter(x=> x.nombre).length); sucBox.querySelector('.suc-nombre').focus(); }
+    });
     form.giro.addEventListener('blur', ()=>{ if(!form.codigo.value) form.codigo.value = sugerirCodigo(form.giro.value, form.nombre_negocio.value); });
     document.getElementById('cancelNewClient').addEventListener('click', closeModal);
     evitarSubmitNativo(form, 'saveNewClient');
@@ -533,6 +545,9 @@
       const nombre_negocio = form.nombre_negocio.value.trim();
       const codigo = form.codigo.value.trim();
       if(!nombre_negocio || !codigo){ showToast('Nombre y código son obligatorios.', 'warn'); return; }
+      const usaSucursales = form.usa_sucursales.checked;
+      const filasSucursales = usaSucursales ? leerSucursalesEditor(sucBox).filter(x=> x.nombre) : [];
+      if(usaSucursales && !filasSucursales.length){ showToast('Escribe el nombre de al menos una sucursal.', 'warn'); return; }
       let logo_url = null;
       const logoFile = form.logo.files[0];
       if(logoFile){
@@ -557,10 +572,271 @@
       const codigoLicencia = generarCodigoLicencia();
       const { error: errLic } = await supabaseClient.from('licencias').insert({ negocio_id: nuevoNegocio.id, codigo: codigoLicencia });
       if(errLic){ showToast('El cliente se guardó, pero no se pudo generar su licencia. Ve a su ficha para generarla.', 'warn'); }
+      if(usaSucursales){
+        const r = await guardarSucursales(nuevoNegocio, filasSucursales, true);
+        if(!r.ok){ closeModal(); showToast('El cliente se guardó, pero las sucursales no: ' + r.msg + ' Ve a su ficha › Sucursales.', 'error'); loadDashboard(); return; }
+      }
       closeModal();
       showToast('Cliente agregado. Dale el código de negocio y la licencia al instalarle su punto de venta.', 'success');
       loadDashboard();
     });
+  }
+
+
+  // ------------------------------------------------------------ Sucursales
+  // Cada sucursal es un negocio "hijo" (padre_id). Hereda estatus, módulos, logo, color y PIN del principal.
+  const PLUS_PRECIO_BASE = 600, PLUS_SUCURSALES_INCLUIDAS = 3, PLUS_PRECIO_SUCURSAL_EXTRA = 200;
+  const ESTILO_CAMPO_SUC = 'font:inherit; font-size:.9rem; padding:9px 11px; border:1px solid var(--line); border-radius:10px; width:100%; min-width:0; background:var(--surface, #fff);';
+  function precioPlusSugerido(n){ return PLUS_PRECIO_BASE + PLUS_PRECIO_SUCURSAL_EXTRA * Math.max(0, n - PLUS_SUCURSALES_INCLUIDAS); }
+  function todasLasSucursales(){ return [].concat(...Object.values(sucursalesPorNegocio)); }
+  function filaSucursalHTML(s, i){
+    const existente = !!s.id;
+    return `
+      <div class="sucursal-fila" data-id="${escapeHTML(s.id || '')}" style="display:grid; grid-template-columns:28px 1fr 1fr auto; gap:8px; align-items:center; margin-bottom:8px;">
+        <span style="color:var(--ink-soft); font-weight:700; text-align:center;">${i + 1}</span>
+        <input type="text" class="suc-nombre" style="${ESTILO_CAMPO_SUC}" placeholder="Nombre de la sucursal (ej. Farmacom Norte)" value="${escapeHTML(s.nombre_negocio || '')}" maxlength="60" />
+        <input type="text" class="suc-direccion" style="${ESTILO_CAMPO_SUC}" placeholder="Dirección para el ticket (opcional)" value="${escapeHTML(existente ? (s.direccion || '') : '')}" />
+        ${existente
+          ? `<label style="display:flex; align-items:center; gap:6px; font-size:.82rem; white-space:nowrap;"><input type="checkbox" class="suc-activa" style="width:auto;" ${s.sucursal_activa === false ? '' : 'checked'} /> Activa</label>`
+          : `<button type="button" class="link-btn suc-quitar" title="Quitar">Quitar</button>`}
+      </div>`;
+  }
+  function editorSucursalesHTML(lista){
+    return `
+      <div class="sucursales-editor">
+        <div class="sucursales-filas">${(lista.length ? lista : [{}]).map(filaSucursalHTML).join('')}</div>
+        <button type="button" class="btn-secondary btn-sm suc-agregar">+ Agregar sucursal</button>
+        <p class="suc-precio" style="font-size:.84rem; color:var(--ink-soft); margin:10px 0 0;"></p>
+      </div>`;
+  }
+  function leerSucursalesEditor(cont){
+    return Array.from(cont.querySelectorAll('.sucursal-fila')).map(f=>({
+      id: f.dataset.id || null,
+      nombre: f.querySelector('.suc-nombre').value.trim(),
+      direccion: f.querySelector('.suc-direccion').value.trim(),
+      activa: f.querySelector('.suc-activa') ? f.querySelector('.suc-activa').checked : true
+    }));
+  }
+  function activarEditorSucursales(cont, alCambiar){
+    const renumerar = ()=>{
+      cont.querySelectorAll('.sucursal-fila').forEach((f, i)=>{ f.firstElementChild.textContent = i + 1; });
+      const activas = leerSucursalesEditor(cont).filter(s=> s.nombre && s.activa).length;
+      const p = cont.querySelector('.suc-precio');
+      if(p) p.innerHTML = `Plus incluye ${PLUS_SUCURSALES_INCLUIDAS} sucursales por ${formatMoney(PLUS_PRECIO_BASE)} al mes; cada una extra, ${formatMoney(PLUS_PRECIO_SUCURSAL_EXTRA)}. `
+        + `Con <b>${activas}</b> sucursal(es): <b>${formatMoney(precioPlusSugerido(activas))}</b> al mes.`;
+      if(alCambiar) alCambiar(activas);
+    };
+    cont.addEventListener('input', renumerar);
+    cont.addEventListener('change', renumerar);
+    cont.addEventListener('click', e=>{
+      if(e.target.closest('.suc-agregar')){
+        const filas = cont.querySelector('.sucursales-filas');
+        filas.insertAdjacentHTML('beforeend', filaSucursalHTML({}, filas.children.length));
+        filas.lastElementChild.querySelector('.suc-nombre').focus();
+        renumerar();
+      }
+      const q = e.target.closest('.suc-quitar');
+      if(q){ q.closest('.sucursal-fila').remove(); renumerar(); }
+    });
+    renumerar();
+  }
+  // Guarda la lista: crea las nuevas, renombra o da de baja las que ya existen (nunca borra datos)
+  async function guardarSucursales(padre, filas, usa){
+    const validas = filas.filter(s=> s.nombre || s.id);
+    if(validas.some(s=> !s.nombre)){ return { ok:false, msg:'Escribe el nombre de cada sucursal.' }; }
+    const nombres = validas.filter(s=> s.activa).map(s=> s.nombre.toLowerCase());
+    if(new Set(nombres).size !== nombres.length){ return { ok:false, msg:'Hay dos sucursales con el mismo nombre.' }; }
+    if(usa && !validas.some(s=> s.activa)){ return { ok:false, msg:'Agrega al menos una sucursal activa.' }; }
+    const faltaSQL = err=> /padre_id|sucursal|usa_sucursales|column|42703|PGRST204/i.test(String(err && err.message || '') + String(err && err.code || ''));
+    let orden = 0;
+    for(const s of validas){
+      orden++;
+      if(s.id){
+        const { error } = await supabaseClient.from('negocios').update({ nombre_negocio: s.nombre, direccion: s.direccion || padre.direccion || null, sucursal_orden: orden, sucursal_activa: s.activa }).eq('id', s.id);
+        if(error) return { ok:false, msg: faltaSQL(error) ? 'Falta correr sucursales_1.sql en Supabase (una sola vez).' : 'No se pudo guardar "' + s.nombre + '": ' + error.message };
+      }else{
+        const { error } = await supabaseClient.from('negocios').insert({ padre_id: padre.id, nombre_negocio: s.nombre, direccion: s.direccion || null, sucursal_orden: orden, sucursal_activa: true });
+        if(error) return { ok:false, msg: faltaSQL(error) ? 'Falta correr sucursales_1.sql en Supabase (una sola vez).' : 'No se pudo crear "' + s.nombre + '": ' + error.message };
+      }
+    }
+    const { error } = await supabaseClient.from('negocios').update({ usa_sucursales: !!usa }).eq('id', padre.id);
+    if(error) return { ok:false, msg: faltaSQL(error) ? 'Falta correr sucursales_1.sql en Supabase (una sola vez).' : 'No se pudo guardar: ' + error.message };
+    return { ok:true };
+  }
+  function renderSucursalesCliente(el, negocio){
+    const lista = sucursalesPorNegocio[negocio.id] || [];
+    el.innerHTML = `
+      <div class="detail-section">
+        <h4>Sucursales</h4>
+        <label class="modulo-row">
+          <input type="checkbox" id="usaSucursalesChk" ${negocio.usa_sucursales ? 'checked' : ''} />
+          <span><b>Este cliente usa sucursales</b><br><small>Al entrar al POS con su código escogen la sucursal. Cada sucursal tiene sus propios productos, existencias, cajeros, turnos y cortes. El PIN del dueño es uno solo para todas. Con la casilla apagada, entran como siempre.</small></span>
+        </label>
+        <div id="sucursalesEditorBox" style="margin-top:12px;">${editorSucursalesHTML(lista)}</div>
+        <p style="font-size:.8rem; color:var(--ink-soft); margin:8px 0 0;">Las sucursales aparecen en el POS con el nombre que escribas, en este orden. "Activa" apagada la oculta del POS; sus ventas y cortes se conservan.</p>
+        <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:14px;">
+          <button type="button" class="btn-primary btn-sm" id="guardarSucursalesBtn">Guardar sucursales</button>
+          <button type="button" class="btn-secondary btn-sm" id="precioSucursalesBtn">Poner el precio mensual sugerido</button>
+        </div>
+        <div id="tiendaSiempreBox"></div>
+        ${lista.length ? `
+          <h4 style="margin-top:20px;">Ver datos de cada sucursal</h4>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            ${lista.map(s=> `<button type="button" class="btn-secondary btn-sm" data-ver-sucursal="${escapeHTML(s.id)}">${escapeHTML(s.nombre_negocio)}${s.sucursal_activa === false ? ' (baja)' : ''}</button>`).join('')}
+          </div>` : ''}
+      </div>`;
+    const box = el.querySelector('#sucursalesEditorBox');
+    let activas = 0;
+    activarEditorSucursales(box, n=>{ activas = n; });
+    el.querySelector('#guardarSucursalesBtn').addEventListener('click', async ()=>{
+      const r = await guardarSucursales(negocio, leerSucursalesEditor(box), el.querySelector('#usaSucursalesChk').checked);
+      if(!r.ok){ showToast(r.msg, 'error'); return; }
+      showToast('Sucursales guardadas. El cliente las verá al volver a entrar a su POS.', 'success');
+      await loadDashboardSilencioso();
+      const actualizado = negocios.find(n=> n.id === negocio.id) || negocio;
+      Object.assign(negocio, actualizado);
+      if(await ofrecerPasarTienda(negocio)) return;
+      renderSucursalesCliente(el, negocio);
+    });
+    el.querySelector('#precioSucursalesBtn').addEventListener('click', async ()=>{
+      const precio = precioPlusSugerido(activas);
+      const { error } = await supabaseClient.from('negocios').update({ precio_mensual: precio }).eq('id', negocio.id);
+      if(error){ showToast('No se pudo cambiar el precio.', 'error'); return; }
+      negocio.precio_mensual = precio;
+      showToast('Precio mensual: ' + formatMoney(precio) + '.', 'success');
+    });
+    el.querySelectorAll('[data-ver-sucursal]').forEach(b=> b.addEventListener('click', ()=> openClientDetail(b.dataset.verSucursal)));
+    renderTiendaDeSiempre(el, negocio);
+  }
+  async function loadDashboardSilencioso(){
+    const { data, error } = await supabaseClient.from('negocios').select('*').order('nombre_negocio');
+    if(!error) separarSucursales(data || []);
+  }
+  function separarSucursales(todos){
+    sucursalesPorNegocio = {};
+    todos.filter(n=> n.padre_id).forEach(h=>{ (sucursalesPorNegocio[h.padre_id] = sucursalesPorNegocio[h.padre_id] || []).push(h); });
+    Object.values(sucursalesPorNegocio).forEach(l=> l.sort((a, b)=> (a.sucursal_orden || 0) - (b.sucursal_orden || 0)));
+    negocios = todos.filter(n=> !n.padre_id);
+  }
+  // ------------------------------------------------------------ Editar datos del cliente
+  function openEditarClienteModal(negocio){
+    const suc = (sucursalesPorNegocio[negocio.id] || []).filter(s=> s.sucursal_activa !== false).length;
+    openModal('Editar datos del cliente', `
+      <form id="editarClienteForm" class="form-grid">
+        <label>Nombre del negocio*<input required name="nombre_negocio" type="text" value="${escapeHTML(negocio.nombre_negocio || '')}" /></label>
+        <label>Giro<input name="giro" type="text" value="${escapeHTML(negocio.giro || '')}" /></label>
+        <label>Nombre de contacto<input name="nombre_contacto" type="text" value="${escapeHTML(negocio.nombre_contacto || '')}" /></label>
+        <label>Teléfono<input name="telefono" type="tel" value="${escapeHTML(negocio.telefono || '')}" /></label>
+        <label>Código para su punto de venta*<input required name="codigo" type="text" value="${escapeHTML(negocio.codigo || '')}" /></label>
+        <p style="font-size:.8rem; color:var(--ink-soft); margin:-6px 0 0;">Si cambias el código, el cliente tendrá que entrar con el código nuevo.</p>
+        <label>Fecha de alta<input name="fecha_alta" type="date" value="${escapeHTML(negocio.fecha_alta || '')}" /></label>
+        <label>Precio mensual*<input required name="precio_mensual" type="number" min="0" step="0.01" value="${Number(negocio.precio_mensual) || 0}" /></label>
+        ${negocio.usa_sucursales ? `<p style="font-size:.8rem; color:var(--ink-soft); margin:-6px 0 0;">Con ${suc} sucursal(es) activa(s), el precio sugerido es ${formatMoney(precioPlusSugerido(suc))}.</p>` : ''}
+        <label>${negocio.es_prueba ? 'Termina la prueba' : 'Próximo pago'}<input name="fecha_proximo_pago" type="date" value="${escapeHTML(negocio.fecha_proximo_pago || '')}" /></label>
+      </form>
+    `, `
+      <button type="button" class="btn-ghost" id="cancelarEditarCliente">Cancelar</button>
+      <button type="button" class="btn-primary" id="guardarEditarCliente">Guardar cambios</button>`);
+    const form = document.getElementById('editarClienteForm');
+    evitarSubmitNativo(form, 'guardarEditarCliente');
+    document.getElementById('cancelarEditarCliente').addEventListener('click', ()=> openClientDetail(negocio.id));
+    document.getElementById('guardarEditarCliente').addEventListener('click', async ()=>{
+      const cambios = {
+        nombre_negocio: form.nombre_negocio.value.trim(),
+        giro: form.giro.value.trim(),
+        nombre_contacto: form.nombre_contacto.value.trim(),
+        telefono: form.telefono.value.trim(),
+        codigo: form.codigo.value.trim(),
+        fecha_alta: form.fecha_alta.value || negocio.fecha_alta || null,
+        precio_mensual: Number(form.precio_mensual.value),
+        fecha_proximo_pago: form.fecha_proximo_pago.value || null
+      };
+      if(!cambios.nombre_negocio || !cambios.codigo){ showToast('Nombre y código son obligatorios.', 'warn'); return; }
+      if(!(cambios.precio_mensual >= 0)){ showToast('Escribe un precio mensual válido.', 'warn'); return; }
+      const { error } = await supabaseClient.from('negocios').update(cambios).eq('id', negocio.id);
+      if(error){ showToast(/duplicate|23505/i.test(String(error.message || '') + String(error.code || '')) ? 'Ese código ya está en uso por otro cliente.' : 'No se pudo guardar: ' + error.message, 'error'); return; }
+      Object.assign(negocio, cambios);
+      showToast('Datos del cliente guardados.', 'success');
+      await loadDashboardSilencioso();
+      renderApp();
+      openClientDetail(negocio.id);
+    });
+  }
+  // ------------------------------------------------------------ La tienda de siempre pasa a una sucursal
+  async function datosDeLaTienda(negocio){
+    const [{ data: v }, { data: snap }, { data: caj }] = await Promise.all([
+      supabaseClient.from('ventas').select('id').eq('negocio_id', negocio.id).limit(1),
+      supabaseClient.from('inventario_snapshot').select('productos').eq('negocio_id', negocio.id).maybeSingle(),
+      supabaseClient.from('cajeros').select('id').eq('negocio_id', negocio.id).limit(1)
+    ]);
+    const productos = (snap && Array.isArray(snap.productos)) ? snap.productos.length : 0;
+    return { tieneVentas: !!(v && v.length), productos, tieneCajeros: !!(caj && caj.length), hay: !!((v && v.length) || productos || (caj && caj.length)) };
+  }
+  function textoMotivoTienda(m){
+    if(m === 'sucursal_con_ventas') return 'Esa sucursal ya tiene ventas propias; escoge otra para no mezclar.';
+    if(m === 'ya_hay_heredera') return 'La tienda de siempre ya se pasó a otra sucursal.';
+    if(m === 'no_es_sucursal') return 'Esa sucursal no es de este cliente.';
+    return 'No se pudo pasar.';
+  }
+  async function pasarTiendaASucursal(negocio, sucursalId){
+    const { data, error } = await supabaseClient.rpc('pasar_tienda_a_sucursal', { p_padre: negocio.id, p_sucursal: sucursalId });
+    if(error){
+      showToast(/PGRST202|42883|Could not find the function/i.test(String(error.message || '') + String(error.code || '')) ? 'Falta correr sucursales_2.sql en Supabase (una sola vez).' : 'No se pudo pasar: ' + (error.message || ''), 'error');
+      return false;
+    }
+    if(!data || !data.ok){ showToast(textoMotivoTienda(data && data.motivo), 'error'); return false; }
+    const m = data.movidos || {};
+    const nombre = (todasLasSucursales().find(s=> s.id === sucursalId) || {}).nombre_negocio || 'la sucursal';
+    showToast('Listo: la tienda de siempre ahora es ' + nombre + ' (' + (m.ventas || 0) + ' ventas, ' + (m.turnos || 0) + ' turnos, ' + (m.cajeros || 0) + ' cajeros).'
+      + (data.cajeros_repetidos ? ' ' + data.cajeros_repetidos + ' cajero(s) no pasaron porque su código ya existía en ' + nombre + '.' : ''), data.cajeros_repetidos ? 'warn' : 'success');
+    await loadDashboardSilencioso();
+    return true;
+  }
+  // Se abre sola al guardar sucursales si la cuenta ya tenía una tienda funcionando
+  async function ofrecerPasarTienda(negocio){
+    const lista = (sucursalesPorNegocio[negocio.id] || []).filter(s=> s.sucursal_activa !== false);
+    if(!lista.length || lista.some(s=> s.sucursal_heredera)) return false;
+    const d = await datosDeLaTienda(negocio);
+    if(!d.hay) return false;
+    openModal('¿Pasar la tienda de siempre a una sucursal?', `
+      <p>Esta cuenta ya tiene datos de la tienda que usaba antes de las sucursales${d.productos ? ` (${d.productos} productos${d.tieneVentas ? ', ventas y cortes' : ''})` : (d.tieneVentas ? ' (ventas y cortes)' : '')}.</p>
+      <p style="font-size:.9rem;">Pasarán completos a la sucursal que escojas: ventas, turnos y cortes, cajeros, gastos, compras, inventario y folios. La computadora de esa tienda entrará a esa sucursal con todo lo que ya tenía.</p>
+      <form class="form-grid" onsubmit="return false;"><label>Sucursal
+        <select id="sucursalHerederaSel">${lista.map(s=> `<option value="${escapeHTML(s.id)}">${escapeHTML(s.nombre_negocio)}</option>`).join('')}</select>
+      </label></form>
+      <p style="font-size:.8rem; color:var(--ink-soft);">Hazlo con la tienda cerrada y su POS diciendo "Respaldado". Las demás sucursales empiezan vacías.</p>
+    `, `
+      <button type="button" class="btn-ghost" id="tiendaAhoraNoBtn">Ahora no</button>
+      <button type="button" class="btn-primary" id="tiendaPasarBtn">Pasar a esta sucursal</button>`);
+    document.getElementById('tiendaAhoraNoBtn').addEventListener('click', ()=> openClientDetail(negocio.id));
+    document.getElementById('tiendaPasarBtn').addEventListener('click', async ()=>{
+      const id = document.getElementById('sucursalHerederaSel').value;
+      const b = document.getElementById('tiendaPasarBtn'); b.disabled = true; b.textContent = 'Pasando…';
+      const ok = await pasarTiendaASucursal(negocio, id);
+      if(!ok){ b.disabled = false; b.textContent = 'Pasar a esta sucursal'; return; }
+      openClientDetail(negocio.id);
+    });
+    return true;
+  }
+  async function renderTiendaDeSiempre(el, negocio){
+    const box = el.querySelector('#tiendaSiempreBox');
+    if(!box) return;
+    const lista = sucursalesPorNegocio[negocio.id] || [];
+    const her = lista.find(s=> s.sucursal_heredera);
+    if(her){
+      box.innerHTML = `<h4 style="margin-top:20px;">Tienda de siempre</h4>
+        <p style="font-size:.86rem; margin:4px 0 8px;">Lo que usaba antes de las sucursales está en <b>${escapeHTML(her.nombre_negocio)}</b>.</p>
+        <button type="button" class="btn-secondary btn-sm" id="repasarTiendaBtn">Pasar a ${escapeHTML(her.nombre_negocio)} lo que haya quedado en la cuenta</button>`;
+      box.querySelector('#repasarTiendaBtn').addEventListener('click', async ()=>{ if(await pasarTiendaASucursal(negocio, her.id)) openClientDetail(negocio.id); });
+      return;
+    }
+    if(!negocio.usa_sucursales || !lista.some(s=> s.sucursal_activa !== false)) return;
+    const d = await datosDeLaTienda(negocio);
+    if(!d.hay || !box.isConnected) return;
+    box.innerHTML = `<h4 style="margin-top:20px;">Tienda de siempre</h4>
+      <p style="font-size:.86rem; margin:4px 0 8px;">Esta cuenta tiene datos de la tienda que usaba antes de las sucursales. Todavía no se pasan a ninguna sucursal.</p>
+      <button type="button" class="btn-primary btn-sm" id="pasarTiendaBtn">Pasar la tienda a una sucursal</button>`;
+    box.querySelector('#pasarTiendaBtn').addEventListener('click', ()=> ofrecerPasarTienda(negocio));
   }
 
   function generarCodigoLicencia(){
@@ -576,8 +852,10 @@
 
   async function openClientDetail(negocioId){
     activeNegocioId = negocioId;
-    const negocio = negocios.find(n=>n.id===negocioId);
+    const negocio = negocios.find(n=>n.id===negocioId) || todasLasSucursales().find(n=>n.id===negocioId);
     if(!negocio) return;
+    const esSucursal = !!negocio.padre_id;
+    const principal = esSucursal ? negocios.find(n=> n.id === negocio.padre_id) : null;
     const [{ data: pagos }, { data: snap }, { data: cajerosCliente }, { data: licenciasCliente }, { data: turnosCliente }] = await Promise.all([
       supabaseClient.from('pagos').select('*').eq('negocio_id', negocioId).order('fecha', {ascending:false}),
       supabaseClient.from('inventario_snapshot').select('*').eq('negocio_id', negocioId).maybeSingle(),
@@ -586,9 +864,9 @@
       supabaseClient.from('turnos').select('*').eq('negocio_id', negocioId).eq('estado','cerrado').order('fecha_cierre', {ascending:false})
     ]);
     const dias = diasRestantes(negocio.fecha_proximo_pago);
-    clienteSubTab = 'pagos';
+    clienteSubTab = esSucursal ? 'inventario' : 'pagos';
 
-    openModal(escapeHTML(negocio.nombre_negocio), `
+    openModal(escapeHTML(negocio.nombre_negocio) + (esSucursal ? ` <small style="font-weight:400; color:var(--ink-soft);">· sucursal de ${escapeHTML(principal ? principal.nombre_negocio : '')}</small>` : ''), `
       <div class="detail-section">
         <div class="detail-grid">
           <div><span>Giro</span>${escapeHTML(negocio.giro||'—')}</div>
@@ -598,29 +876,38 @@
           <div><span>Precio mensual</span>${formatMoney(negocio.precio_mensual)}</div>
           <div><span>Estatus</span><span class="status-pill status-${negocio.estatus}">${negocio.estatus==='activo'?'Activo':'Suspendido'}</span>${negocio.estatus==='activo' && negocio.es_prueba ? ' <span class="status-pill status-prueba">En prueba'+(negocio.prueba_extendida?' (extendida)':'')+'</span>' : ''}</div>
           <div><span>${negocio.es_prueba ? 'Termina la prueba' : 'Próximo pago'}</span>${negocio.fecha_proximo_pago || 'Sin pagos'}${dias!==null && negocio.estatus==='activo' ? (dias<0 ? ` (vencido hace ${Math.abs(dias)}d)` : ` (${dias}d)`) : ''}</div>
+          ${esSucursal ? '' : `<div><span>Sucursales</span>${negocio.usa_sucursales ? (()=>{ const l = sucursalesPorNegocio[negocio.id] || []; const a = l.filter(x=> x.sucursal_activa !== false).length; return a + (a === 1 ? ' activa' : ' activas') + (l.length > a ? ' · ' + (l.length - a) + ' de baja' : ''); })() : 'No usa'}</div>`}
         </div>
+        ${esSucursal ? '' : `<button type="button" class="btn-secondary btn-sm" id="editarClienteBtn" style="margin-top:12px;">Editar</button>`}
       </div>
       <div class="admin-subnav">
-        <button type="button" class="sub-tab-btn active" data-subtab="pagos">Pagos</button>
+        ${esSucursal ? '' : '<button type="button" class="sub-tab-btn active" data-subtab="pagos">Pagos</button>'}
         <button type="button" class="sub-tab-btn" data-subtab="inventario">Inventario</button>
         <button type="button" class="sub-tab-btn" data-subtab="usuarios">Usuarios</button>
         <button type="button" class="sub-tab-btn" data-subtab="cortes">Cortes</button>
+        ${esSucursal ? '' : `<button type="button" class="sub-tab-btn" data-subtab="sucursales">Sucursales</button>
         <button type="button" class="sub-tab-btn" data-subtab="modulos">Módulos</button>
-        <button type="button" class="sub-tab-btn" data-subtab="config">Marca y ticket</button>
+        <button type="button" class="sub-tab-btn" data-subtab="config">Marca y ticket</button>`}
         <button type="button" class="sub-tab-btn" data-subtab="reporte">Reporte</button>
       </div>
       <div id="clienteSubContent"></div>
     `, `
       <button type="button" class="btn-ghost" id="closeDetail">Cerrar</button>
-      ${negocio.estatus==='activo'
+      ${esSucursal ? `<button type="button" class="btn-secondary" id="volverPrincipalBtn">Volver a ${escapeHTML(principal ? principal.nombre_negocio : 'principal')}</button>` : `${negocio.estatus==='activo'
         ? `<button type="button" class="btn-danger" id="suspendBtn">Suspender servicio</button>`
         : `<button type="button" class="btn-primary" id="reactivateBtn">Reactivar servicio</button>`}
       ${negocio.estatus==='activo' && negocio.es_prueba && !negocio.prueba_extendida ? `<button type="button" class="btn-secondary" id="extendTrialBtn">Extender prueba (+15 días)</button>` : ''}
-      <button type="button" class="btn-primary" id="registerPaymentBtn">Registrar pago</button>
+      <button type="button" class="btn-primary" id="registerPaymentBtn">Registrar pago</button>`}
     `, { pantallaCompleta:true });
 
     document.getElementById('closeDetail').addEventListener('click', closeModal);
-    document.getElementById('registerPaymentBtn').addEventListener('click', ()=> openPaymentModal(negocio));
+    const editarClienteBtn = document.getElementById('editarClienteBtn');
+    if(editarClienteBtn) editarClienteBtn.addEventListener('click', ()=> openEditarClienteModal(negocio));
+    const registerPaymentBtn = document.getElementById('registerPaymentBtn');
+    if(registerPaymentBtn) registerPaymentBtn.addEventListener('click', ()=> openPaymentModal(negocio));
+    const volverPrincipalBtn = document.getElementById('volverPrincipalBtn');
+    if(volverPrincipalBtn) volverPrincipalBtn.addEventListener('click', ()=>{ openClientDetail(negocio.padre_id).then(()=>{ clienteSubTab = 'sucursales'; const b = document.querySelector('[data-subtab="sucursales"]'); if(b) b.click(); }); });
+    document.querySelectorAll('[data-subtab]').forEach(b=> b.classList.toggle('active', b.dataset.subtab===clienteSubTab));
     const suspendBtn = document.getElementById('suspendBtn');
     if(suspendBtn) suspendBtn.addEventListener('click', ()=> toggleEstatus(negocio, 'suspendido'));
     const reactivateBtn = document.getElementById('reactivateBtn');
@@ -645,6 +932,10 @@
     const el = document.getElementById('clienteSubContent');
     if(!el) return;
 
+    if(clienteSubTab==='sucursales'){
+      renderSucursalesCliente(el, negocio);
+      return;
+    }
     if(clienteSubTab==='pagos'){
       el.innerHTML = `
         <div class="detail-section">
