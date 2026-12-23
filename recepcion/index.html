@@ -106,6 +106,17 @@
   const BARCODE_FORMATS = ['ean_13','ean_8','upc_a','upc_e','code_128','code_39','codabar','itf'];
 
   let etiquetaLote = '';
+  let sucursalLote = (()=>{ try{ return localStorage.getItem('recepcionSucursal') || ''; }catch(e){ return ''; } })();
+  function sucursalesUsadas(){ try{ return JSON.parse(localStorage.getItem('recepcionSucursalesUsadas') || '[]'); }catch(e){ return []; } }
+  function recordarSucursal(n){
+    try{
+      localStorage.setItem('recepcionSucursal', n);
+      if(!n) return;
+      const l = sucursalesUsadas().filter(x=> x.toLowerCase() !== n.toLowerCase());
+      l.unshift(n);
+      localStorage.setItem('recepcionSucursalesUsadas', JSON.stringify(l.slice(0, 10)));
+    }catch(e){}
+  }
   let capturados = cargarCapturados();
   let scannerStream = null;
   let pantallaEscaneoActiva = false;
@@ -158,6 +169,8 @@
         <h1>Recepción de mercancía</h1>
         <p class="sub">Escanea cada producto que te llegue y captura sus datos. Al final descargas un Excel listo para cargarlo en Administración.</p>
         <form id="inicioForm" class="form-grid">
+          <label>Sucursal a la que llegó la mercancía (si el negocio tiene sucursales)<input name="sucursal" type="text" list="sucursalesUsadasList" placeholder="Ej. Farmacom Norte" value="${escapeHTML(sucursalLote)}" autocomplete="off" /></label>
+          <datalist id="sucursalesUsadasList">${sucursalesUsadas().map(n=> `<option value="${escapeHTML(n)}"></option>`).join('')}</datalist>
           <label>Nombre del negocio o entrega (para nombrar el archivo, opcional)<input name="etiqueta" type="text" placeholder="Ej. Refaccionaria Torres - 24 sep" value="${escapeHTML(etiquetaLote)}" /></label>
           <button type="submit" class="btn-primary">Comenzar a escanear</button>
           ${capturados.length ? `<button type="button" class="btn-ghost" id="verListaBtn0">Ver lista guardada (${capturados.length})</button>` : ''}
@@ -166,6 +179,8 @@
     document.getElementById('inicioForm').addEventListener('submit', (e)=>{
       e.preventDefault();
       etiquetaLote = e.target.etiqueta.value.trim();
+      sucursalLote = (e.target.elements.namedItem('sucursal') || { value:'' }).value.trim();
+      recordarSucursal(sucursalLote);
       try{
         if(!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
         if(audioCtx.state === 'suspended') audioCtx.resume();
@@ -393,7 +408,7 @@
     document.getElementById('app').innerHTML = `
       <div class="lista-wrap">
         <div class="lista-header">
-          <h1>Productos capturados (${capturados.length})</h1>
+          <h1>Productos capturados (${capturados.length})${sucursalLote ? ` <small style="font-weight:600; font-size:.8rem; color:#15803d;">· ${escapeHTML(sucursalLote)}</small>` : ''}</h1>
           <button type="button" class="btn-ghost" id="volverEscanearBtn" style="width:auto;">← Seguir escaneando</button>
         </div>
         <div class="table-scroll">
@@ -442,7 +457,15 @@
     const ws = XLSX.utils.aoa_to_sheet(datos);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Recepción');
-    const nombreArchivo = 'recepcion_' + (etiquetaLote ? etiquetaLote.replace(/[^a-z0-9]+/gi,'_') + '_' : '') + new Date().toLocaleDateString('en-CA') + '.xlsx';
+    // Hoja de datos: el POS la lee para avisar si se carga en otra sucursal
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([
+      ['Sucursal', sucursalLote || ''],
+      ['Entrega', etiquetaLote || ''],
+      ['Fecha', new Date().toLocaleString('es-MX')],
+      ['Productos', capturados.length]
+    ]), 'Datos');
+    const limpiar = t=> t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/gi, '_').replace(/^_|_$/g, '');
+    const nombreArchivo = 'recepcion_' + (sucursalLote ? limpiar(sucursalLote) + '_' : '') + (etiquetaLote ? limpiar(etiquetaLote) + '_' : '') + new Date().toLocaleDateString('en-CA') + '.xlsx';
     XLSX.writeFile(wb, nombreArchivo);
     showToast('Excel descargado.', 'success');
   }
